@@ -2,7 +2,7 @@
 // Licensed under the Apache License, Version 2.0 or the MIT license,
 // at your option.
 
-//! The `C2PATextManifestWrapper` frame from the current C2PA working draft.
+//! The `C2PATextManifestWrapper` frame from C2PA specification 2.5.
 //!
 //! A wrapper is a `U+FEFF` marker followed by the variation-selector encoding of
 //! `magic(8) + version(1) + big-endian length(4) + payload + optional padding`.
@@ -163,7 +163,7 @@ fn scan(text: &str, mut visit: impl FnMut(&[u8], usize, usize)) {
 /// Every valid v1 wrapper in `text`, in order of appearance.
 ///
 /// A candidate whose magic matches but whose frame does not decode is not
-/// included here. [`extract`] still rejects the asset as corrupted.
+/// included here, matching the 2.5 rule that such a candidate is ignored.
 pub fn locate_all(text: &str) -> Vec<Wrapper> {
     let mut found = Vec::new();
     scan(text, |run, start, length| {
@@ -176,17 +176,13 @@ pub fn locate_all(text: &str) -> Vec<Wrapper> {
 
 /// The single valid wrapper in `text`.
 ///
-/// Zero valid wrappers and no candidate at all is [`Error::NotFound`], the only
-/// outcome meaning the text carries no provenance. More than one valid wrapper
-/// is [`Error::MultipleWrappers`] (`manifest.text.multipleWrappers`), and a
-/// candidate that fails to decode when no valid wrapper was found is
-/// [`Error::CorruptedWrapper`] (`manifest.text.corruptedWrapper`) — both are
-/// reportable failures. See [`Error::is_no_manifest_located`].
-///
+/// Follows the 2.5 detection algorithm: a candidate whose magic does not match,
+/// or whose frame cannot be fully decoded, is not a valid wrapper and is
+/// ignored. No valid wrapper is [`Error::NotFound`]; more than one is
+/// [`Error::MultipleWrappers`]. Both mean the asset is treated as if no
+/// manifests were located (see [`Error::is_no_manifest_located`]) and neither
+/// carries a status code.
 pub fn extract(text: &str) -> Result<Wrapper, Error> {
-    if has_corrupted_candidate(text) {
-        return Err(Error::CorruptedWrapper);
-    }
     let mut found = locate_all(text);
     match found.len() {
         1 => Ok(found.remove(0)),
@@ -206,21 +202,6 @@ fn has_candidate(text: &str) -> bool {
         }
     });
     seen
-}
-
-/// Whether a selector run carries the specified magic but fails to decode as
-/// the specified frame.
-pub(crate) fn has_corrupted_candidate(text: &str) -> bool {
-    let mut corrupted = false;
-    scan(text, |run, start, length| {
-        if run.len() >= MAGIC.len()
-            && run[..MAGIC.len()] == MAGIC
-            && decode_frame(run, start, length).is_none()
-        {
-            corrupted = true;
-        }
-    });
-    corrupted
 }
 
 /// The v2 frame: the v1 layout with `version = 2` and a truncated SHA-256 over
@@ -410,7 +391,7 @@ mod tests {
     }
 
     #[test]
-    fn no_wrapper_is_absence_but_many_is_a_reportable_failure() {
+    fn many_valid_wrappers_mean_no_manifest_located() {
         assert_eq!(extract(HOST), Err(Error::NotFound));
         assert!(Error::NotFound.is_no_manifest_located());
 
@@ -418,41 +399,57 @@ mod tests {
         let two = embed(&one, PAYLOAD).unwrap();
         assert_eq!(extract(&two), Err(Error::MultipleWrappers));
         assert_eq!(locate_all(&two).len(), 2);
-        // Two wrappers were located, so this is a rejection, not an absence.
-        assert!(!Error::MultipleWrappers.is_no_manifest_located());
-        assert_eq!(
-            Error::MultipleWrappers.code(),
-            Some("manifest.text.multipleWrappers")
-        );
+        // 2.5 A.8 placement rule 5: treated as if no manifests were located,
+        // with no status code.
+        assert!(Error::MultipleWrappers.is_no_manifest_located());
+        assert_eq!(Error::MultipleWrappers.code(), None);
     }
 
-    #[test]
-    fn a_mangled_candidate_beside_a_valid_one_is_rejected() {
-        // Wrong version: the candidate does not decode, so the asset fails.
+    fn mangled_frame() -> String {
+        // Wrong version: the candidate does not decode.
         let mut framed = MAGIC.to_vec();
         framed.push(9);
         framed.extend_from_slice(&16u32.to_be_bytes());
         framed.extend_from_slice(PAYLOAD);
-        let bad = carry(&framed);
-        let good = encode(PAYLOAD).unwrap();
-        let asset = format!("{HOST}{bad}{good}");
-        assert_eq!(extract(&asset), Err(Error::CorruptedWrapper));
-        assert_eq!(locate_all(&asset).len(), 1);
+        carry(&framed)
     }
 
     #[test]
-    fn a_lone_mangled_candidate_reports_corruption_not_absence() {
+    fn a_mangled_candidate_beside_a_valid_one_is_ignored() {
+        // 2.5 detection algorithm: an undecodable candidate "shall be ignored".
+        let good = encode(PAYLOAD).unwrap();
+        for asset in [
+            format!("{HOST}{}{good}", mangled_frame()),
+            format!("{HOST}{good}{}", mangled_frame()),
+        ] {
+            let w = extract(&asset).unwrap();
+            assert_eq!(w.payload, PAYLOAD);
+            assert_eq!(locate_all(&asset).len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_mangled_candidate_beside_two_valid_ones_is_still_multiple() {
+        let good = encode(PAYLOAD).unwrap();
+        let asset = format!("{HOST}{}{good}{good}", mangled_frame());
+        assert_eq!(extract(&asset), Err(Error::MultipleWrappers));
+    }
+
+    #[test]
+    fn a_lone_mangled_candidate_is_ignored_so_no_manifest_is_located() {
         let mut framed = MAGIC.to_vec();
         framed.push(VERSION);
         framed.extend_from_slice(&99u32.to_be_bytes()); // declares more than it carries
         framed.extend_from_slice(PAYLOAD);
-        let asset = format!("{HOST}{}", carry(&framed));
-        let err = extract(&asset).unwrap_err();
-        assert_eq!(err, Error::CorruptedWrapper);
-        // A magic number was detected, so this is a reportable failure rather
-        // than an unsigned asset.
-        assert!(!err.is_no_manifest_located());
-        assert_eq!(err.code(), Some("manifest.text.corruptedWrapper"));
+        for asset in [
+            format!("{HOST}{}", carry(&framed)),
+            format!("{HOST}{}", mangled_frame()),
+        ] {
+            let err = extract(&asset).unwrap_err();
+            assert_eq!(err, Error::NotFound);
+            assert!(err.is_no_manifest_located());
+            assert_eq!(err.code(), None);
+        }
     }
 
     #[test]
@@ -569,8 +566,8 @@ mod tests {
             let v1 = embed(HOST, PAYLOAD).unwrap();
             assert_eq!(v2::extract(&v1, &TestHasher), Err(Error::CorruptedWrapper));
             let two = v2::embed(HOST, PAYLOAD, &TestHasher).unwrap();
-            // v1 detection sees a candidate it cannot decode, so it fails safe.
-            assert_eq!(extract(&two), Err(Error::CorruptedWrapper));
+            // v1 detection ignores a candidate it cannot decode (2.5).
+            assert_eq!(extract(&two), Err(Error::NotFound));
         }
 
         #[test]
