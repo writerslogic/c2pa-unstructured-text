@@ -7,53 +7,39 @@ use std::fmt;
 /// Errors from locating a wrapper or validating an unstructured-text hard
 /// binding.
 ///
-/// # Two wrapper outcomes are reportable failures
+/// # Wrapper location outcomes (C2PA 2.5)
 ///
-/// The specification defines two failure codes for wrapper location:
+/// The specification (2.5, A.8) defines no validation status code for wrapper
+/// location. A candidate whose magic number does not match, or whose structure
+/// cannot be fully decoded, "is not a valid wrapper and shall be ignored", and a
+/// validator that finds more than one valid wrapper "shall treat the asset as
+/// if no manifests were located".
 ///
-/// - `manifest.text.corruptedWrapper` — a magic number was detected but the
-///   wrapper was malformed or incomplete. A candidate that does not decode is
-///   *not* silently ignored; it is reported.
-/// - `manifest.text.multipleWrappers` — more than one *valid* wrapper was found.
-///
-/// Only [`Error::NotFound`] means the text carries no provenance at all, and
-/// only it carries no status code. [`Error::is_no_manifest_located`] draws that
-/// line for a caller surfacing provenance state to a user: "unsigned" versus
-/// "carried provenance that was rejected".
-///
-/// # A known tension in the specification
-///
-/// Placement rule 5 says a validator "may encounter multiple wrappers" and that
-/// "selection of the intended wrapper is governed by the `exclusions` field of
-/// the `c2pa.hash.data` assertion", which reads as though multiple wrappers are
-/// recoverable. The Validation Status Codes section says more than one valid
-/// wrapper is a `manifest.text.multipleWrappers` failure. These cannot both be
-/// followed.
-///
-/// This crate follows the explicit failure code, because that is the normative
-/// statement a validator is judged against, and because text that accreted a
-/// second wrapper has also changed the bytes the hard binding covers — so the
-/// "recoverable" reading would let a hash pass over text the claim never
-/// described.
+/// [`Error::NotFound`] and [`Error::MultipleWrappers`] therefore both satisfy
+/// [`Error::is_no_manifest_located`], and neither carries a status code.
+/// [`wrapper::extract`](crate::wrapper::extract) ignores undecodable candidates
+/// and returns [`Error::NotFound`] when no valid wrapper remains.
+/// [`Error::CorruptedWrapper`] is retained for the opt-in `checksum-v2`
+/// extension and for [`wrapper::decode_exact`](crate::wrapper::decode_exact),
+/// where a failed decode is reported rather than ignored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
-    /// No valid `C2PATextManifestWrapper` was located and no candidate was
-    /// detected either: the text simply carries no wrapper.
+    /// No valid `C2PATextManifestWrapper` was located. Candidates that do not
+    /// decode are ignored, so this also covers text whose only candidates are
+    /// malformed.
     NotFound,
-    /// One or more candidates were detected (a `U+FEFF` followed by a
-    /// variation-selector run whose leading bytes match the magic) but none
-    /// fully decoded.
+    /// A selector run failed to decode as a wrapper.
     ///
-    /// Reported as `manifest.text.corruptedWrapper`: the magic number was
-    /// detected but the wrapper was malformed or incomplete. This is also the
-    /// *fail-safe* outcome — the codec rejected a mangled carrier rather than
-    /// decoding it to wrong bytes.
+    /// Not produced by [`wrapper::extract`](crate::wrapper::extract), which
+    /// ignores such candidates as 2.5 requires. Reported by the `checksum-v2`
+    /// extension (a failed checksum) and by
+    /// [`wrapper::decode_exact`](crate::wrapper::decode_exact). Carries no
+    /// specification status code; 2.5 removed `manifest.text.corruptedWrapper`.
     CorruptedWrapper,
-    /// More than one valid wrapper was located.
-    ///
-    /// Reported as `manifest.text.multipleWrappers`. Not a disambiguation
-    /// opportunity: text that accreted a second wrapper has also changed the
-    /// bytes covered by the hard binding.
+    /// More than one valid wrapper was located. 2.5 requires the asset to be
+    /// treated as if no manifests were located, so this classifies as
+    /// [`Error::is_no_manifest_located`] and carries no status code; 2.5 removed
+    /// `manifest.text.multipleWrappers`.
     MultipleWrappers,
     /// The payload exceeds the `u32` `manifestLength` field of the wrapper frame.
     PayloadTooLarge(usize),
@@ -76,10 +62,9 @@ impl Error {
     /// the condition carries no status code.
     pub fn code(&self) -> Option<&'static str> {
         Some(match self {
-            Self::CorruptedWrapper => "manifest.text.corruptedWrapper",
-            Self::MultipleWrappers => "manifest.text.multipleWrappers",
-            // Carrying no wrapper at all is an unsigned asset, not a failure.
-            Self::NotFound => return None,
+            // 2.5 defines no status code for wrapper location; the asset is
+            // treated as if no manifests were located.
+            Self::NotFound | Self::CorruptedWrapper | Self::MultipleWrappers => return None,
             // Embed-time input errors, not validation outcomes.
             Self::PayloadTooLarge(_) | Self::UnrepresentableGap(_) => return None,
             Self::MalformedExclusion => "assertion.dataHash.malformed",
@@ -88,15 +73,16 @@ impl Error {
         })
     }
 
-    /// Whether this error means the asset carries no provenance at all, as
-    /// opposed to provenance that was found and rejected. Callers that surface
-    /// provenance state to a user need this distinction: the former is
-    /// "unsigned", the latter is "invalid".
-    ///
-    /// Only [`Error::NotFound`] qualifies. A corrupted or duplicated wrapper is
-    /// a reportable failure, not an absence.
+    /// Whether the asset must be treated as if no manifests were located: no
+    /// valid wrapper, an undecodable one, or more than one valid wrapper
+    /// (C2PA 2.5, A.8). Callers surfacing provenance state map this to
+    /// "unsigned"; the remaining errors concern a located manifest or the
+    /// caller's input.
     pub fn is_no_manifest_located(&self) -> bool {
-        matches!(self, Self::NotFound)
+        matches!(
+            self,
+            Self::NotFound | Self::CorruptedWrapper | Self::MultipleWrappers
+        )
     }
 }
 
@@ -170,17 +156,12 @@ mod tests {
     }
 
     #[test]
-    fn the_two_wrapper_failure_codes_are_emitted() {
-        // Both are registered in the specification's validation-codes registry,
-        // so a validator built on this crate must be able to report them.
-        assert_eq!(
-            Error::CorruptedWrapper.code(),
-            Some("manifest.text.corruptedWrapper")
-        );
-        assert_eq!(
-            Error::MultipleWrappers.code(),
-            Some("manifest.text.multipleWrappers")
-        );
+    fn wrapper_outcomes_carry_no_status_code() {
+        // 2.5 removed manifest.text.corruptedWrapper and
+        // manifest.text.multipleWrappers from the registry.
+        for e in [Error::CorruptedWrapper, Error::MultipleWrappers] {
+            assert_eq!(e.code(), None, "{e:?}");
+        }
     }
 
     #[test]
@@ -190,9 +171,7 @@ mod tests {
                 assert!(
                     matches!(
                         code,
-                        "manifest.text.corruptedWrapper"
-                            | "manifest.text.multipleWrappers"
-                            | "assertion.dataHash.malformed"
+                        "assertion.dataHash.malformed"
                             | "assertion.dataHash.mismatch"
                             | "algorithm.unsupported"
                     ),
@@ -203,18 +182,13 @@ mod tests {
     }
 
     #[test]
-    fn only_an_absent_wrapper_means_unsigned() {
-        assert_eq!(Error::NotFound.code(), None);
-        assert!(Error::NotFound.is_no_manifest_located());
-
-        // A corrupted or duplicated wrapper is provenance that was found and
-        // rejected, so reporting it as "unsigned" would understate the problem.
-        for e in [Error::CorruptedWrapper, Error::MultipleWrappers] {
-            assert!(
-                !e.is_no_manifest_located(),
-                "{e:?} must not classify as unsigned"
-            );
-            assert!(e.code().is_some(), "{e:?} should report a code");
+    fn wrapper_location_outcomes_mean_no_manifest_located() {
+        for e in [
+            Error::NotFound,
+            Error::CorruptedWrapper,
+            Error::MultipleWrappers,
+        ] {
+            assert!(e.is_no_manifest_located(), "{e:?}");
         }
     }
 

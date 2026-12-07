@@ -75,26 +75,15 @@ fn every_negative_case_reports_the_specified_outcome() {
         raw(&v)
     };
 
-    // Only text carrying no wrapper at all is unsigned. A frame whose magic
-    // matched, and text carrying two valid wrappers, are reportable failures.
+    // C2PA 2.5: a candidate that does not decode is ignored, and two valid
+    // wrappers mean no manifests were located. No status code is defined for
+    // either, so every case classifies as no-manifest-located.
     for (name, asset, expected) in [
         ("bad-magic", format!("{HOST}{bad_magic}"), None),
         ("no-wrapper", HOST.to_string(), None),
-        (
-            "bad-version",
-            format!("{HOST}{bad_version}"),
-            Some("manifest.text.corruptedWrapper"),
-        ),
-        (
-            "bad-length",
-            format!("{HOST}{bad_length}"),
-            Some("manifest.text.corruptedWrapper"),
-        ),
-        (
-            "two-wrappers",
-            format!("{HOST}{good}{good}"),
-            Some("manifest.text.multipleWrappers"),
-        ),
+        ("bad-version", format!("{HOST}{bad_version}"), None),
+        ("bad-length", format!("{HOST}{bad_length}"), None),
+        ("two-wrappers", format!("{HOST}{good}{good}"), None),
     ] {
         let err = wrapper::extract(&asset).unwrap_err();
         assert_eq!(
@@ -102,10 +91,9 @@ fn every_negative_case_reports_the_specified_outcome() {
             expected,
             "{name}: wrong status code for {err:?}"
         );
-        assert_eq!(
+        assert!(
             err.is_no_manifest_located(),
-            expected.is_none(),
-            "{name}: {err:?} misclassified as unsigned"
+            "{name}: {err:?} must classify as no manifests located"
         );
     }
 }

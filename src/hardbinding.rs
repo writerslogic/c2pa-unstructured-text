@@ -234,6 +234,11 @@ pub fn compute_data_hash(
 ///
 /// The ranges must match the located wrapper. An assertion that excludes some
 /// other span would otherwise hash a document the wrapper does not describe.
+///
+/// Wrapper location follows C2PA 2.5: undecodable candidates are ignored, and
+/// more than one valid wrapper yields [`Error::MultipleWrappers`] even when the
+/// exclusions single one out. A single exclusion beyond that is treated as
+/// malformed; 2.5 does not make that explicit (see the README).
 pub fn verify_data_hash(
     text: &str,
     data_hash: &DataHash,
@@ -241,24 +246,16 @@ pub fn verify_data_hash(
     normalizer: &impl Normalizer,
 ) -> Result<(), Error> {
     let alg = Algorithm::from_id(&data_hash.alg)?;
-    if wrapper::has_corrupted_candidate(text) {
-        return Err(Error::CorruptedWrapper);
-    }
-    // Selection is governed by the asserted exclusion: a file may carry old
-    // wrappers, but exactly one must be selected for this claim.
-    let matching = wrapper::locate_all(text)
-        .into_iter()
-        .filter(|wrapper| {
-            data_hash.exclusions.contains(&Exclusion {
-                start: wrapper.start,
-                length: wrapper.length,
+    // 2.5 A.8 rule 5: more than one valid wrapper means no manifests were
+    // located, whatever the exclusions say. Undecodable candidates are ignored.
+    let located = wrapper::extract(text)?;
+    if data_hash.exclusions.len() != 1
+        || data_hash.exclusions[0]
+            != (Exclusion {
+                start: located.start,
+                length: located.length,
             })
-        })
-        .count();
-    if matching > 1 {
-        return Err(Error::MultipleWrappers);
-    }
-    if matching == 0 || data_hash.exclusions.len() != 1 {
+    {
         return Err(Error::MalformedExclusion);
     }
     let covered = hashed_bytes(text, &data_hash.exclusions, normalizer)?;
@@ -426,7 +423,7 @@ mod tests {
     }
 
     #[test]
-    fn exclusions_select_one_wrapper_and_reject_selecting_many() {
+    fn exclusions_cannot_select_among_many_valid_wrappers() {
         let one = wrapper::embed(HOST, PAYLOAD).unwrap();
         let asset = wrapper::embed(&one, b"older manifest").unwrap();
         let wrappers = wrapper::locate_all(&asset);
@@ -447,6 +444,39 @@ mod tests {
         assert_eq!(
             verify_data_hash(&asset, &dh, &SumHasher, &AsciiNormalizer),
             Err(Error::MultipleWrappers)
+        );
+    }
+
+    #[test]
+    fn exclusion_of_one_wrapper_does_not_rescue_a_second_valid_wrapper() {
+        let one = wrapper::embed(HOST, PAYLOAD).unwrap();
+        let asset = wrapper::embed(&one, b"older manifest").unwrap();
+        let mut dh =
+            compute_data_hash(&one, Algorithm::Sha256, &SumHasher, &AsciiNormalizer).unwrap();
+        dh.hash = SumHasher.digest(Algorithm::Sha256, HOST.as_bytes());
+        assert_eq!(
+            verify_data_hash(&asset, &dh, &SumHasher, &AsciiNormalizer),
+            Err(Error::MultipleWrappers)
+        );
+    }
+
+    #[test]
+    fn an_undecodable_candidate_is_ignored_when_verifying() {
+        let mut framed = wrapper::MAGIC.to_vec();
+        framed.push(9); // unsupported version
+        framed.extend_from_slice(&16u32.to_be_bytes());
+        framed.extend_from_slice(PAYLOAD);
+        let mut bad = String::from(wrapper::MARKER);
+        bad.extend(framed.iter().map(|&b| crate::vs::byte_to_vs(b)));
+        let good = wrapper::embed(HOST, PAYLOAD).unwrap();
+        // The mangled candidate precedes the valid wrapper; the exclusion
+        // covers only the valid one.
+        let asset = format!("{bad}{good}");
+        let dh =
+            compute_data_hash(&asset, Algorithm::Sha256, &SumHasher, &AsciiNormalizer).unwrap();
+        assert_eq!(
+            verify_data_hash(&asset, &dh, &SumHasher, &AsciiNormalizer),
+            Ok(())
         );
     }
 

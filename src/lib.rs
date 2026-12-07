@@ -5,7 +5,7 @@
 //! C2PA manifest embedding and hard binding for unstructured text.
 //!
 //! Implements the *Embedding Manifests into Unstructured Text* section of the
-//! C2PA Technical Specification, which carries a C2PA Manifest Store inside a
+//! C2PA Technical Specification 2.5, which carries a C2PA Manifest Store inside a
 //! Unicode text stream as a run of non-rendering variation selectors, so that
 //! provenance survives copy and paste between systems that have no file.
 //!

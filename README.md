@@ -1,12 +1,19 @@
-### c2pa-unstructured-text
+<!-- repo-header:start -->
+<img src="https://github.com/writerslogic.png?size=160" alt="c2pa-unstructured-text logo" width="120" align="left">
 
-C2PA manifest embedding and hard binding for unstructured text using Unicode variation selectors.
+<h1>c2pa-unstructured-text</h1>
 
-[![CI](https://img.shields.io/github/actions/workflow/status/writerslogic/c2pa-unstructured-text/ci.yml?branch=main&label=CI)](https://github.com/writerslogic/c2pa-unstructured-text/actions/workflows/ci.yml) [![OpenSSF Scorecard](https://img.shields.io/ossf-scorecard/github.com/writerslogic/c2pa-unstructured-text)](https://securityscorecards.dev/viewer/?uri=github.com/writerslogic/c2pa-unstructured-text) [![crates.io](https://img.shields.io/crates/v/c2pa-unstructured-text.svg)](https://crates.io/crates/c2pa-unstructured-text) [![License](https://img.shields.io/crates/l/c2pa-unstructured-text.svg)](#license)
+<p><strong>C2PA manifest embedding and hard binding for unstructured text using Unicode variation selectors</strong></p>
+
+<br clear="left">
+
+[![CI](https://img.shields.io/github/actions/workflow/status/writerslogic/c2pa-unstructured-text/ci.yml?style=flat-square&labelColor=20232a&branch=main&label=CI)](https://github.com/writerslogic/c2pa-unstructured-text/actions/workflows/ci.yml) [![OpenSSF Scorecard](https://img.shields.io/ossf-scorecard/github.com/writerslogic/c2pa-unstructured-text?style=flat-square&labelColor=20232a&label=OpenSSF)](https://securityscorecards.dev/viewer/?uri=github.com/writerslogic/c2pa-unstructured-text) [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/14416/badge)](https://www.bestpractices.dev/projects/14416) [![License](https://img.shields.io/github/license/writerslogic/c2pa-unstructured-text?style=flat-square&labelColor=20232a&color=007ec6&label=license)](https://github.com/writerslogic/c2pa-unstructured-text/blob/main/LICENSE-APACHE) [![Code of Conduct](https://img.shields.io/badge/code%20of%20conduct-Contributor%20Covenant%202.1-6a4c93?style=flat-square&labelColor=20232a)](https://github.com/writerslogic/c2pa-unstructured-text/blob/main/CODE_OF_CONDUCT.md) [![C2PA](https://img.shields.io/badge/standard-C2PA%20related-6a4c93?style=flat-square&labelColor=20232a)](https://c2pa.org/) [![GitHub Sponsors](https://img.shields.io/badge/GitHub%20Sponsors-Sponsor-EA4AAA?style=flat-square&labelColor=20232a)](https://github.com/sponsors/dcondrey) <a href="https://crates.io/crates/c2pa-unstructured-text"><img src="https://img.shields.io/crates/v/c2pa-unstructured-text.svg?style=flat-square&labelColor=20232a&color=007ec6" alt="crates.io"></a> <a href="https://docs.rs/c2pa-unstructured-text"><img src="https://img.shields.io/docsrs/c2pa-unstructured-text?style=flat-square&labelColor=20232a&color=007ec6" alt="docs.rs"></a>
+[![C2PA 2.5 | Compliant](https://img.shields.io/badge/C2PA_2.5-Compliant-2ea44f?style=flat-square)](https://spec.c2pa.org/specifications/specifications/2.5/specs/C2PA_Specification.html)
+<!-- repo-header:end -->
 
 ## Overview
 
-Implements **Embedding Manifests into Unstructured Text** from the [current C2PA specification working draft](https://github.com/c2pa-org/specifications/blob/main/docs/modules/specs/partials/Embedding/Manifests_Text.adoc), which carries a C2PA Manifest Store inside a Unicode text stream as a run of non-rendering variation selectors, so provenance survives copy and paste between systems that have no file. This method is not part of the published 2.4 release; consumers should treat the wire format as draft until it ships in a released specification.
+Implements **Embedding Manifests into Unstructured Text** from the [C2PA specification 2.5](https://spec.c2pa.org/specifications/specifications/2.5/specs/C2PA_Specification.html#embedding_manifests_into_unstructured_text), which carries a C2PA Manifest Store inside a Unicode text stream as a run of non-rendering variation selectors, so provenance survives copy and paste between systems that have no file. The specification describes the method as one that should only be used where no other embedding method is feasible.
 
 ```
 Hello world.<U+FEFF><variation-selector run carrying magic|version|length|manifest>
@@ -107,17 +114,23 @@ This is the part of the method implementations most easily diverge on, so it is 
 
 ## Locating
 
-The specification defines two failure codes here, and the crate reports both:
+C2PA 2.5 defines no validation status code for wrapper location. It specifies
+two rules instead:
 
-| outcome | code | meaning |
-|---|---|---|
-| no wrapper, no candidate | *(none)* | the text is unsigned |
-| candidate detected, none decodes | `manifest.text.corruptedWrapper` | magic found, frame malformed |
-| more than one valid wrapper | `manifest.text.multipleWrappers` | rejected |
+- A candidate whose magic number does not match, or whose structure cannot be
+  fully decoded, "is not a valid wrapper and shall be ignored".
+- A validator that finds more than one valid wrapper "shall treat the asset as
+  if no manifests were located".
 
-Only the first means the text carries no provenance, which is what
-`is_no_manifest_located()` reports — an integrator needs to tell "carries no
-provenance" from "carried provenance that was rejected":
+| outcome | `Error` | `code()` | `is_no_manifest_located()` |
+|---|---|---|---|
+| no valid wrapper (including only malformed candidates) | `NotFound` | none | true |
+| more than one valid wrapper | `MultipleWrappers` | none | true |
+
+`wrapper::extract` ignores undecodable candidates, so a malformed candidate
+beside one valid wrapper still yields the valid wrapper. `Error::CorruptedWrapper`
+is kept for the `checksum-v2` extension and `wrapper::decode_exact`, where a
+failed decode is reported; it also classifies as no manifests located.
 
 ```rust
 use c2pa_unstructured_text::{wrapper, Error};
@@ -128,14 +141,12 @@ assert!(err.is_no_manifest_located());
 assert_eq!(err.code(), None);
 ```
 
-A candidate carrying the wrapper magic that fails to decode is reported as
-`manifest.text.corruptedWrapper`, even when another valid wrapper is present.
-
-> [!WARNING]
-> The specification is in tension here. Placement rule 5 says a validator "may
-> encounter multiple wrappers" and that selection "is governed by the
-> `exclusions` field", while the status-code section makes more than one valid
-> wrapper a failure. This crate follows the explicit failure code.
+`verify_data_hash` locates the wrapper the same way, then requires the
+assertion's single exclusion to match the wrapper's byte range. Exclusions do
+not select among several valid wrappers. Whether an additional exclusion range
+should instead raise the informational `assertion.dataHash.additionalExclusionsPresent`
+is not settled by the text-specific rules in 2.5, so such an assertion is
+currently rejected as `assertion.dataHash.malformed`.
 
 ## Comparison with the structured-text binding
 
